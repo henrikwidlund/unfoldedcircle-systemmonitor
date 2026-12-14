@@ -160,8 +160,7 @@ internal sealed class SystemMonitorWebSocketHandler(
         }
 
         // Clear an earlier poll request, the loop polls at start anyway
-        // ReSharper disable once MethodHasAsyncOverloadWithCancellation
-        _pollRequest.Wait(0);
+        await _pollRequest.WaitAsync(0, CancellationToken.None);
         var pollInterval = TimeSpan.FromSeconds(intervalSeconds ?? 10);
         TimeSpan nextPollDelay;
         var pollBackoff = TimeSpan.Zero;
@@ -169,14 +168,7 @@ internal sealed class SystemMonitorWebSocketHandler(
         do
         {
             nextPollDelay = pollInterval;
-            if (subscribedEntitiesHolder.SubscribedEntities.Count == 0)
-                continue;
-
-            // Do not poll the remote's API while it is in standby.
-            if (_isInStandby)
-                continue;
-
-            if (pollBackoff > TimeSpan.Zero && Stopwatch.GetElapsedTime(lastFailureTimestamp) < pollBackoff)
+            if (!CanPoll(subscribedEntitiesHolder, pollBackoff, lastFailureTimestamp))
                 continue;
 
             var flattenedSubscribedEntityIds = subscribedEntitiesHolder.SubscribedEntities
@@ -194,24 +186,36 @@ internal sealed class SystemMonitorWebSocketHandler(
             }
             catch (Exception e)
             {
-                if (e is not OperationCanceledException)
-                    _logger.FailureDuringEvent(wsId, e);
-
-                // The API can be slow right after wake-up: try again soon without back-off.
-                if (!cancellationToken.IsCancellationRequested && Stopwatch.GetElapsedTime(Interlocked.Read(ref _exitStandbyTimestamp)) < WakeUpRetryWindow)
-                {
-                    nextPollDelay = WakeUpRetryDelay;
-                }
-                // Unreachable API: wait longer after each failure.
-                else if (!cancellationToken.IsCancellationRequested)
-                {
-                    pollBackoff = pollBackoff == TimeSpan.Zero
-                        ? MinPollBackoff
-                        : TimeSpan.FromTicks(Math.Min(pollBackoff.Ticks * 2, MaxPollBackoff.Ticks));
-                    lastFailureTimestamp = Stopwatch.GetTimestamp();
-                }
+                nextPollDelay = OnPollFailure(e, wsId, pollInterval, ref pollBackoff, ref lastFailureTimestamp, cancellationToken);
             }
         } while (!cancellationToken.IsCancellationRequested && await WaitForNextPollAsync(nextPollDelay, cancellationToken));
+    }
+
+    private bool CanPoll(SubscribedEntitiesHolder subscribedEntitiesHolder, TimeSpan pollBackoff, long lastFailureTimestamp) =>
+        subscribedEntitiesHolder.SubscribedEntities.Count > 0
+        // Do not poll the remote's API while it is in standby.
+        && !_isInStandby
+        && (pollBackoff <= TimeSpan.Zero || Stopwatch.GetElapsedTime(lastFailureTimestamp) >= pollBackoff);
+
+    // Logs the failure if it is not an OperationCanceledException, updates the back-off and returns the delay before the next poll
+    private TimeSpan OnPollFailure(Exception e, string wsId, TimeSpan pollInterval, ref TimeSpan pollBackoff, ref long lastFailureTimestamp, CancellationToken cancellationToken)
+    {
+        if (e is not OperationCanceledException)
+            _logger.FailureDuringEvent(wsId, e);
+
+        if (cancellationToken.IsCancellationRequested)
+            return pollInterval;
+
+        // The API can be slow right after wake-up: try again soon without back-off.
+        if (Stopwatch.GetElapsedTime(Interlocked.Read(ref _exitStandbyTimestamp)) < WakeUpRetryWindow)
+            return WakeUpRetryDelay;
+
+        // Unreachable API: wait longer after each failure.
+        pollBackoff = pollBackoff == TimeSpan.Zero
+            ? MinPollBackoff
+            : TimeSpan.FromTicks(Math.Min(pollBackoff.Ticks * 2, MaxPollBackoff.Ticks));
+        lastFailureTimestamp = Stopwatch.GetTimestamp();
+        return pollInterval;
     }
 
     // Returns early when a poll is requested
